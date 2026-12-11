@@ -3,8 +3,8 @@
 Copy `config.example.json` to `config.json`, restrict access to that file, and
 fill in the panel `url`, API `token`, `profile` UUID, and the list of
 subscription `urls`. The configuration file contains credentials and is ignored
-by Git. A persistent pool tracks normalized outbound hashes, subscription
-membership, connectivity, latency, and optional speed measurements.
+by Git. Each run fetches subscriptions and measures candidates from scratch; no outbound
+state is saved or loaded. Legacy `state_file` settings are ignored.
 
 Configuration is loaded from `config.json` beside `environment.py`, regardless
 of the current working directory. Set `REMNAWAVE_CONFIG_FILE` to select a
@@ -40,23 +40,13 @@ Optional JSON settings:
 - `probe_attempts`: total connectivity attempts per outbound, including the
   first attempt (default 3, range 1–10). A candidate is considered unavailable
   only after all attempts fail; Xray setup errors abort the run.
-- `state_file`: persistent state path, default `state.json` beside the script.
-  It contains full outbound connection details and credentials; it is created
-  with mode `0600`. Keep custom state paths and their `.lock` files private and
-  out of version control. If the state file is lost while the panel still has
-  managed outbounds, bootstrap requires a successful subscription refresh and
-  probes; back up this file securely. If there are duplicate managed outbounds,
-  matching configurations are reconciled by hash after a successful refresh;
-  an explicitly referenced panel tag is preserved where possible, otherwise the
-  first existing panel tag is retained. Reconciliation stops if removing a tag
-  would break another explicit routing-rule reference.
 - `probe_timeout`: timeout in seconds for each probe request (default 10, maximum
   120). Multiple candidates and URLs can make a run take several minutes.
 - `probe_concurrency`: maximum number of candidate outbounds checked in parallel
   (default 4, range 1–32). Each active check starts its own Xray process; probe
-  URLs for an individual outbound remain sequential. Saved configurations are
-  checked first, then newly discovered configurations. Speed checks are performed
-  for newly discovered passing configurations; logs appear in completion order. Checks can
+  URLs for an individual outbound remain sequential. All discovered configurations are
+  checked on every run. Speed checks are performed
+  for all passing configurations; logs appear in completion order. Checks can
   consume significant bandwidth and time.
 - `max_outbounds`: maximum number of best passing candidates to add to the
   profile (default 20, range 1–1000).
@@ -120,26 +110,13 @@ Each location-matched candidate is checked before being added. A temporary Xray
 process receives the candidate configuration through an anonymous temporary file
 and exposes a randomly assigned, password-protected SOCKS inbound on loopback.
 Probe requests go through that inbound and the candidate, not the configured
-subscription-download proxy. Each run has two routines. First, all saved active
-and reserve outbounds are rechecked with the configured retry count, and failed
-active entries are replaced from the healthy saved pool when possible. Second,
-subscriptions are refreshed and newly discovered configurations are checked. A
-saved configuration that is absent from all successfully refreshed sources is
-removed and replaced if a healthy candidate is available. Invalid individual
-VLESS entries are skipped; if a subscription contains any invalid entries,
-previously saved entries from that source are retained until a clean refresh.
-A failed, empty, or wholly invalid subscription aborts the refresh without
-removals; a completed first-routine health update may already have been applied.
-
-Configuration identity is SHA-256 of canonical outbound JSON excluding its tag;
-subscription identities are hashes of their URLs. The state stores full outbound
-credentials, measurements, last-check timestamps, and source membership. Saved
-entries that fail all attempts are retained as unhealthy with their last
-successful latency and checked again on a later run. Healthy active entries
-remain selected; vacancies are filled by saved speed (when available), then
-latency. New passing configurations are eligible as
-soon as discovered. If no healthy replacement exists, the current panel profile
-is left unchanged, even if it contains an unhealthy or removed outbound.
+subscription-download proxy. Every run refreshes subscriptions, deduplicates
+configurations, checks connectivity, measures speed for passing candidates, and
+publishes the best candidates up to `max_outbounds`. No previous measurements or
+active-selection history are reused. Invalid entries and unavailable subscriptions
+are skipped. If no healthy candidates remain, the panel is left unchanged.
+Matching panel tags referenced by routing rules are preserved; removing a tag
+still referenced by a routing rule stops the update.
 
 Latency is the average time from starting the SOCKS connection to receiving HTTP
 headers across the status probe requests; the same requests check connectivity,
@@ -150,21 +127,19 @@ subscription numbers. Duplicate configurations track all source subscriptions.
 Measurements are approximate and concurrent tests share available bandwidth;
 speed-check failure does not make an otherwise healthy outbound ineligible.
 
-Every panel update is preceded by a private backup and a persistent pending-update
-record. On restart, an interrupted update is reconciled against the panel; if
-the result does not match either expected state, the script stops for manual
-reconciliation. A file lock prevents concurrent non-dry-run updaters using the
-same state file. Before each update, current panel outbounds are re-read and
-compared with the last observed profile; external changes stop the run. Other
-fields are refreshed, but the API update is not atomic, so edits between read and
-write can still be overwritten. Avoid editing the profile while this script runs.
-Dry runs check the current state but do not modify state or panel. Probe URLs must
-be HTTPS and their certificates trusted by the local system. Linux `/proc` access
-is needed to verify each temporary listening port belongs to its Xray process.
+Every successful non-dry run sends a panel update, even if the selected outbounds
+are unchanged. Each update is preceded by a private profile backup. Backups and
+GeoIP download caches remain, but are not used as outbound state. Old state and
+lock files are no longer read or written and can be deleted manually.
+Before updating, current panel outbounds are re-read; external changes stop the
+run. The API update is not atomic, so avoid concurrent updater runs or manual
+profile edits while the script runs. There is no persistent lock or pending-update
+recovery record.
 
-Explicit relative paths are interpreted relative to the current working
-directory. Run `python3 main.py --dry-run` to inspect proposed outbound changes
-without updating the panel or persistent state.
+Probe URLs must use HTTPS with locally trusted certificates. Linux `/proc` access
+is needed to verify temporary Xray listening ports. Explicit relative paths use
+the current working directory. Run `python3 main.py --dry-run` to check fresh
+candidates and preview changes without updating the panel or creating backups.
 
 Progress, warnings, and errors are logged to stderr and the configured rotating
 file with abbreviated levels and millisecond timestamps, for example

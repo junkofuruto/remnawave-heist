@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 
 import copy
-import json, logging, math, os, re, secrets, sys, urllib.parse
+import hashlib, json, logging, math, os, re, secrets, sys, urllib.parse
 from concurrent.futures import FIRST_COMPLETED, ThreadPoolExecutor, wait
 from datetime import datetime, timezone
 
@@ -10,7 +10,6 @@ from environment import config
 from geoip import GeoIP, GeoIPError
 from logging_setup import configure_logging
 from remnawave_api import ProfileConflictError, RemnawaveAPI
-from state import StateError, load_state, outbound_hash, save_state, state_lock, subscription_hash
 from vless import fetch_subscription, link_to_outbound
 from xray_probe import XrayProbeError, check_outbound, check_speed, configure_xray_concurrency, require_xray
 
@@ -18,6 +17,18 @@ logger = logging.getLogger("remnawave.main")
 
 TAG_PREFIX = "out-auto-"
 DRY_RUN = "--dry-run" in sys.argv
+
+def outbound_hash(outbound):
+    content = copy.deepcopy(outbound)
+    content.pop("tag", None)
+    encoded = json.dumps(content, sort_keys=True, separators=(",", ":"), ensure_ascii=False,
+                         allow_nan=False).encode("utf-8")
+    return hashlib.sha256(encoded).hexdigest()
+
+
+def subscription_hash(url):
+    return hashlib.sha256(url.encode("utf-8")).hexdigest()
+
 
 def probe_with_retries(outbound):
     for attempt in range(1, config.probe_attempts + 1):
@@ -120,20 +131,10 @@ def refresh_subscriptions(opener):
     return discovered, incomplete_sources
 
 
-def rank_saved(state):
+def rank_candidates(state):
     items = [item for item in state["outbounds"].values() if item.get("latency_ms") is not None]
     return sorted(items, key=lambda item: (-(item.get("download_mbps") or 0), item["latency_ms"],
                                            outbound_hash(item["outbound"])))
-
-
-def save_checked_state(state):
-    if DRY_RUN:
-        return
-    try:
-        save_state(config.state_file, state)
-    except StateError as e:
-        logger.error("%s; profile not updated", e)
-        raise SystemExit(1) from None
 
 
 def _routing_tag_references(value):
@@ -151,26 +152,12 @@ def _routing_tag_references(value):
     return set()
 
 
-def publish_saved(state, api, profile, run_id, retired_active=None):
+def publish_candidates(state, api, profile, run_id):
     original = profile.get("config", profile)
     if isinstance(original, str):
         original = json.loads(original)
-    ranked = rank_saved(state)
-    # Keep the panel's existing tag for active configurations: routing rules may
-    # reference it. For duplicate hashes, preserve the first panel occurrence.
-    panel_managed = {}
-    for outbound in original.get("outbounds", []):
-        if str(outbound.get("tag", "")).startswith(TAG_PREFIX):
-            panel_managed.setdefault(outbound_hash(outbound), outbound)
-    for item in ranked:
-        digest = outbound_hash(item["outbound"])
-        if item.get("active") and digest in panel_managed:
-            item["outbound"] = copy.deepcopy(panel_managed[digest])
-    # Keep healthy active entries stable; fill vacancies from the best reserve.
-    active = [item for item in ranked if item.get("active")][:config.max_outbounds]
-    active_hashes = {outbound_hash(item["outbound"]) for item in active}
-    reserve = [item for item in ranked if outbound_hash(item["outbound"]) not in active_hashes]
-    selected = active + reserve[:config.max_outbounds - len(active)]
+    ranked = rank_candidates(state)
+    selected = ranked[:config.max_outbounds]
     panel_references = _routing_tag_references(original.get("routing", {}))
     duplicate_tags = {}
     for outbound in original.get("outbounds", []):
@@ -209,13 +196,6 @@ def publish_saved(state, api, profile, run_id, retired_active=None):
     if stable_tag_change:
         logger.error("A managed tag would be reused for a different configuration; profile not changed")
         raise SystemExit(1)
-    if proposed == existing:
-        if not DRY_RUN:
-            selected_hashes = {outbound_hash(item["outbound"]) for item in selected}
-            for digest, item in state["outbounds"].items():
-                item["active"] = digest in selected_hashes
-            save_checked_state(state)
-        return selected, existing
     if DRY_RUN:
         logger.info("Dry run: would publish %d healthy outbounds", len(selected))
         return selected, existing
@@ -228,27 +208,15 @@ def publish_saved(state, api, profile, run_id, retired_active=None):
     except OSError:
         logger.error("Could not save profile backup; profile not changed")
         raise SystemExit(1) from None
-    state["pending"] = {"previous": copy.deepcopy(existing), "proposed": copy.deepcopy(proposed),
-                        "previous_records": copy.deepcopy(retired_active or {})}
-    save_checked_state(state)
     try:
         api.update_outbounds(config.profile, existing, proposed)
     except ProfileConflictError:
-        state.pop("pending", None)
-        save_checked_state(state)
         logger.error("Panel outbounds changed externally; stopping without overwriting; backup: %s", backup)
         raise SystemExit(1) from None
     except SystemExit:
-        logger.error("Panel update outcome is uncertain; rerun to reconcile state; backup: %s", backup)
+        logger.error("Panel update outcome is uncertain; inspect the panel before rerunning; backup: %s", backup)
         raise
-    selected_hashes = {outbound_hash(item["outbound"]) for item in selected}
-    for digest, item in state["outbounds"].items():
-        item["active"] = digest in selected_hashes
-    state.pop("pending", None)
-    save_checked_state(state)
     logger.info("Published %d healthy outbounds; backup: %s", len(selected), backup)
-    if retired_active:
-        logger.info("Removed %d active configuration(s) absent from refreshed subscriptions", len(retired_active))
     return selected, proposed
 
 
@@ -264,7 +232,6 @@ def update_pool(state, passing):
             "last_latency_ms": latency.latency_ms,
             "download_mbps": previous.get("download_mbps"),
             "checked_at": now,
-            "active": previous.get("active", False),
         }
 
 
@@ -317,119 +284,37 @@ def run_routines():
     try:
         require_xray(config.xray_binary)
         configure_xray_concurrency(config.xray_concurrency)
-        state = load_state(config.state_file, config.url, config.profile, restrict_permissions=not DRY_RUN)
         api = RemnawaveAPI(config.url, config.token, config.ssl_ctx)
         profile = api.get_profile(config.profile)
-        panel_config = profile.get("config", profile)
-        if isinstance(panel_config, str):
-            panel_config = json.loads(panel_config)
-        pending_update = state.get("pending")
-        if pending_update:
-            actual = panel_config.get("outbounds", [])
-            if actual == pending_update["proposed"]:
-                applied = True
-            elif actual == pending_update["previous"]:
-                applied = False
-            else:
-                raise StateError("panel differs from pending update; manual reconciliation required")
-            if not applied:
-                state["outbounds"].update(pending_update.get("previous_records", {}))
-            logger.info("Reconciled an interrupted panel update against the current profile")
-            state.pop("pending")
-        managed = [item for item in panel_config.get("outbounds", [])
-                   if str(item.get("tag", "")).startswith(TAG_PREFIX)]
-        panel_hashes = {outbound_hash(item) for item in managed}
-        duplicate_count = len(managed) - len(panel_hashes)
-        if duplicate_count:
-            logger.warning("Panel contains %d duplicate managed outbound(s); they will be reconciled after successful checks",
-                           duplicate_count)
-        saved = state["outbounds"]
-        unknown_active = panel_hashes - set(saved)
-        if saved and unknown_active:
-            raise StateError("panel contains managed outbounds missing from persistent state; manual reconciliation required")
-        for digest, item in saved.items():
-            item["active"] = digest in panel_hashes
-
         opener = download_opener(config.proxy)
         geoip = None
         if config.geoip_country_codes:
             logger.info("Loading GeoIP databases")
             geoip = GeoIP(config.geoip_ipv4_url, config.geoip_ipv6_url, config.geoip_cache_dir, opener,
                           country_codes=config.geoip_country_codes)
-
-        logger.info("Checking subscriptions for updates")
-        discovered, incomplete_sources = refresh_subscriptions(opener)
-        retained_sources = {}
-        for digest, item in saved.items():
-            seen_sources = discovered[digest][1] if digest in discovered else []
-            retained = [source for source in item["sources"] if source in incomplete_sources]
-            sources = list(dict.fromkeys(seen_sources + retained))
-            if sources:
-                retained_sources[digest] = sources
-        dropped_active = {digest: copy.deepcopy(item) for digest, item in saved.items()
-                          if digest not in retained_sources and item.get("active")}
-        for digest in list(saved):
-            if digest not in retained_sources:
-                del saved[digest]
-            else:
-                saved[digest]["sources"] = retained_sources[digest]
-        new_candidates = [value for digest, value in discovered.items() if digest not in saved]
-        logger.info("Found %d new configurations", len(new_candidates))
-        passing_new = probe_candidates(new_candidates, geoip)
-        update_pool(state, passing_new)
-        for item in saved.values():
-            if outbound_hash(item["outbound"]) in panel_hashes:
-                item["active"] = True
-        now = datetime.now(timezone.utc).isoformat()
-        for outbound, sources in new_candidates:
-            digest = outbound_hash(outbound)
-            if digest not in saved:
-                saved[digest] = {"outbound": outbound, "sources": list(sources), "latency_ms": None,
-                                 "download_mbps": None, "checked_at": now, "active": False}
-        if not rank_saved(state):
-            saved.update(dropped_active)
-            save_checked_state(state)
+        logger.info("Refreshing subscriptions")
+        discovered, _ = refresh_subscriptions(opener)
+        logger.info("Checking %d configurations", len(discovered))
+        passing = probe_candidates(list(discovered.values()), geoip)
+        candidates = {"outbounds": {}}
+        update_pool(candidates, passing)
+        if not rank_candidates(candidates):
             logger.error("No healthy replacement available; profile not changed")
             raise SystemExit(1)
-        try:
-            selected_items, current_outbounds = publish_saved(state, api, profile, secrets.token_hex(4), dropped_active)
-        except SystemExit:
-            if not DRY_RUN and "pending" not in state:
-                saved.update(dropped_active)
-                save_checked_state(state)
-            raise
-        if not DRY_RUN:
-            profile = copy.deepcopy(profile)
-            profile_config = profile.get("config", profile)
-            if isinstance(profile_config, str):
-                profile_config = json.loads(profile_config)
-                profile["config"] = profile_config
-            profile_config["outbounds"] = current_outbounds
-        accepted = {outbound_hash(item[0]) for item in passing_new}
-        pending_measurements = [outbound_hash(item["outbound"]) for item in rank_saved(state)
-                                if outbound_hash(item["outbound"]) in accepted]
-        refresh_speed(state, pending_measurements)
-        save_checked_state(state)
-        selected_items, _ = publish_saved(state, api, profile, secrets.token_hex(4))
-        log_results(state, selected_items)
+        refresh_speed(candidates, list(candidates["outbounds"]))
+        selected_items, _ = publish_candidates(candidates, api, profile, secrets.token_hex(4))
+        log_results(candidates, selected_items)
         if DRY_RUN:
-            logger.info("Dry run complete; profile and persistent state not updated")
+            logger.info("Dry run complete; profile not updated")
             print(json.dumps([item["outbound"] for item in selected_items[:2]], indent=2))
-    except (StateError, GeoIPError, XrayProbeError) as e:
+    except (GeoIPError, XrayProbeError) as e:
         logger.error("%s; stopping without further panel updates", e)
         raise SystemExit(1) from None
 
 
 def main():
     try:
-        if DRY_RUN:
-            run_routines()
-        else:
-            with state_lock(config.state_file):
-                run_routines()
-    except StateError as e:
-        logger.error("%s; profile not changed", e)
-        raise SystemExit(1) from None
+        run_routines()
     except KeyboardInterrupt:
         logger.warning("Interrupted by user; exiting gracefully")
         raise SystemExit(130) from None

@@ -32,7 +32,6 @@ class Config:
     probe_concurrency: int = 8
     probe_attempts: int = 3
     xray_concurrency: int = 4
-    state_file: Path = BASE_DIR / "state.json"
     max_outbounds: int = 20
     speed_test_url: str = field(default=DEFAULT_SPEED_URL, repr=False)
     speed_test_bytes: int = DEFAULT_SPEED_BYTES
@@ -67,7 +66,7 @@ def load_config(path: Path) -> Config:
         not isinstance(url, str) or not url.strip() for url in urls
     ):
         sys.exit("config value urls must be a non-empty list of non-empty strings")
-    for key in ("cert", "backup_dir", "geoip_cache_dir", "geoip_ipv4_url", "geoip_ipv6_url", "log_file", "state_file"):
+    for key in ("cert", "backup_dir", "geoip_cache_dir", "geoip_ipv4_url", "geoip_ipv6_url", "log_file"):
         if key in data and (not isinstance(data[key], str) or not data[key].strip()):
             sys.exit(f"config value {key} must be a non-empty string")
 
@@ -172,20 +171,12 @@ def load_config(path: Path) -> Config:
         probe_concurrency=probe_concurrency,
         probe_attempts=probe_attempts,
         xray_concurrency=xray_concurrency,
-        state_file=Path(data.get("state_file", BASE_DIR / "state.json")),
         max_outbounds=max_outbounds,
         speed_test_url=speed_test_url,
         speed_test_bytes=speed_test_bytes,
         xray_binary=xray_binary,
         log_file=Path(data.get("log_file", BASE_DIR / "logs" / "remnawave.log")),
     )
-    protected = {path.resolve(), result.log_file.resolve()}
-    if result.cert is not None:
-        protected.add(result.cert.resolve())
-    state_path = result.state_file.resolve()
-    lock_path = result.state_file.with_name(result.state_file.name + ".lock").resolve()
-    if state_path in protected or lock_path in protected or state_path == lock_path:
-        sys.exit("config value state_file and its lock must differ from config, certificate and log paths")
     return result
 
 

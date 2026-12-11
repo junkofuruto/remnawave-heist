@@ -15,7 +15,6 @@
   "probe_concurrency": 8,
   "probe_attempts": 3,
   "xray_concurrency": 4,
-  "state_file": "state.json",
   "log_file": "logs/remnawave.log",
   "max_outbounds": 20,
   "speed_test_url": "https://speed.cloudflare.com/__down?bytes=1000000",
